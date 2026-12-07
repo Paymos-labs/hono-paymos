@@ -1,0 +1,64 @@
+{
+  "name": "@paymos/hono",
+  "version": "1.0.0",
+  "description": "Official Paymos Hono middleware and zero-dependency edge client for HMAC-SHA256 webhook verification and custodial stablecoin and gold-backed XAUT payments.",
+  "keywords": [
+    "hono",
+    "hono-middleware",
+    "paymos",
+    "webhooks",
+    "hmac",
+    "cloudflare-workers",
+    "edge",
+    "deno",
+    "bun",
+    "crypto-payments",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "xaut"
+  ],
+  "homepage": "https://paymos.io/docs/webhooks",
+  "bugs": "https://github.com/Paymos-labs/hono-paymos/issues",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Paymos-labs/hono-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run build && npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "hono": "^4.0.0"
+  },
+  "devDependencies": {
+    "hono": "^4.7.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
