@@ -13,7 +13,7 @@ Paymos is a custodial crypto payment processor accepting **4 stablecoins** (`USD
 
 - **100% Web Standards / Edge-Runtime Compatible:** Built strictly on `crypto.subtle`, `TextEncoder`, and `fetch` with zero `node:*` imports and zero runtime dependencies. Runs unmodified on **Cloudflare Workers**, **Deno**, **Bun**, and **Node.js 18+**.
 - **`paymosWebhook()` Middleware:** Reads raw request body bytes, verifies `X-Webhook-Signature: t={unix},v1={hex}` fail-closed with constant-time comparison, dual-`v1=` secret rotation support, and a bounded replay window (`300s` default, `0..86400s`), then attaches `paymosWebhookEvent` and `paymosWebhookRawBody` to Hono's `ContextVariableMap`.
-- **`paymosClient()` Middleware & `PaymosClient`:** Canonical HMAC-SHA256 request signing (`X-Request-Timestamp` + `Authorization: HMAC-SHA256 {api_key}:{signature}`), strict `https://` anti-SSRF base URL validation, RFC 7807 `PaymosApiError`, and safe retries on idempotent requests and `429`.
+- **`paymosClient()` Middleware & `PaymosClient`:** Canonical HMAC-SHA256 request signing (`X-Request-Timestamp` + `Authorization: HMAC-SHA256 {api_key}:{signature}`), strict `https://` anti-SSRF base URL validation, RFC 9457 `PaymosApiError`, and safe retries on idempotent requests and `429`.
 - **Single API Base URL:** Uses `https://api.paymos.io` for both Sandbox (`pk_test_*` / `rk_test_*`) and Production (`pk_live_*` / `rk_live_*`).
 
 ## Installation
@@ -62,8 +62,20 @@ export default app;
 Fail-closed responses from `paymosWebhook()`:
 
 - Returns **`401`** if the webhook secret is missing/empty, `X-Webhook-Signature` is missing or malformed (including duplicate or non-integer `t=`), the timestamp exceeds `toleranceSeconds`, or no `v1=` signature matches the raw payload bytes.
-- Returns **`400`** if a validly signed body is invalid JSON or is not a JSON object (e.g. `null`, `[1, 2]`, or primitives).
-- Customize error responses via `onError(error, c)`.
+- Returns **`400`** if a validly signed body is invalid UTF-8, invalid JSON, or is not a JSON object (e.g. `null`, `[1, 2]`, or primitives).
+- Default error responses follow Paymos's canonical **RFC 9457 Problem Details** format (`Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`) with static safe messages and zero internal exception or configuration leakage (internal configuration/clock failures are masked as `invalid_signature`):
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#invalid_signature",
+  "title": "Unauthorized",
+  "status": 401,
+  "detail": "Webhook signature verification failed.",
+  "code": "invalid_signature"
+}
+```
+
+- Customize error responses via `onError(error, c)` (which receives the full `PaymosWebhookErrorContext`).
 
 ### 2. Inject `PaymosClient` in Routes (`paymosClient`)
 
@@ -154,7 +166,7 @@ isValidBaseUrl("https://api.paymos.io"); // true
   - `createRefund(input)` (`POST /v1/refunds`; requires `invoice_id`, `mode` in `full | overpayment`, and `external_order_id` 1–200 UTF-16 code units)
   - `getRefund(refundId)` (`GET /v1/refunds/{id}`), `listRefunds(params?)` (`GET /v1/refunds`), `getTime()` (`GET /v1/time`), `request(method, path, options?)`
 - **Crypto & Security:** `signRequest`, `canonicalizeQuery`, `sha256Hex`, `computeBodyHash`, `verifyWebhookSignature`, `signWebhookPayload`, `buildWebhookSignatureHeader`, `parseWebhookSignatureHeader`, `constantTimeEqual`, `isValidBaseUrl`, `normalizeBaseUrl`
-- **Errors:** `PaymosError`, `PaymosConfigurationError`, `PaymosApiError` (RFC 7807 `ProblemDetails`)
+- **Errors:** `PaymosError`, `PaymosConfigurationError`, `PaymosApiError` (RFC 9457 `ProblemDetails`)
 
 ## License
 

@@ -7,6 +7,7 @@ import {
   PAYMOS_GOLD_BACKED_ASSETS,
   PAYMOS_STABLECOINS,
   PAYMOS_TIMESTAMP_HEADER,
+  PAYMOS_USER_AGENT,
   PAYMOS_WEBHOOK_SIGNATURE_HEADER,
   PAYMOS_WITHDRAWAL_NETWORKS,
   PaymosApiError,
@@ -112,9 +113,39 @@ const TON_WEBHOOK_FIXTURES = [
   },
 ];
 
+async function expectProblemResponse(
+  res: Response,
+  expectedStatus: 400 | 401,
+  expectedCode: string,
+  expectedDetail: string,
+  options?: { forbiddenSubstrings?: string[] },
+): Promise<Record<string, unknown>> {
+  expect(res.status).toBe(expectedStatus);
+  expect(res.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+
+  const rawText = await res.text();
+  for (const forbidden of options?.forbiddenSubstrings ?? []) {
+    expect(rawText, `response must not leak ${JSON.stringify(forbidden)}`).not.toContain(forbidden);
+  }
+
+  const body = JSON.parse(rawText) as Record<string, unknown>;
+  expect("error" in body, "must not include legacy 'error' envelope key").toBe(false);
+  expect(body).toEqual({
+    type: `https://paymos.io/docs/errors/codes#${expectedCode}`,
+    title: expectedStatus === 401 ? "Unauthorized" : "Bad Request",
+    status: expectedStatus,
+    detail: expectedDetail,
+    code: expectedCode,
+  });
+  return body;
+}
+
 describe("Paymos product catalog constants", () => {
   it("lists 4 stablecoins, 1 gold-backed asset (XAUT), 13 deposit networks, and 11 withdrawal networks", () => {
     expect(PAYMOS_API_BASE_URL).toBe("https://api.paymos.io");
+    expect(PAYMOS_USER_AGENT).toBe("paymos-hono/1.0.1");
     expect(PAYMOS_STABLECOINS).toEqual(["USDT", "USDC", "USD1", "DAI"]);
     expect(PAYMOS_GOLD_BACKED_ASSETS).toEqual(["XAUT"]);
     expect(PAYMOS_ACCEPTED_ASSETS).toHaveLength(5);
@@ -513,7 +544,7 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toEqual({ received: "evt_123" });
 
-    // Missing binding fails closed with HTTP 401
+    // Missing binding fails closed with HTTP 401 RFC 9457 ProblemDetails masked as invalid_signature
     const missingSecretRes = await app.request(
       "/webhooks/paymos",
       {
@@ -523,10 +554,16 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       {},
     );
-    expect(missingSecretRes.status).toBe(401);
+    await expectProblemResponse(
+      missingSecretRes,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: ["empty_secret", "not configured", VECTOR_WEBHOOK.secret] },
+    );
   });
 
-  it("returns 401 on missing signature, tampered body, expired timestamp, missing secret, and duplicate/malformed t=", async () => {
+  it("returns RFC 9457 401 ProblemDetails on missing signature, tampered body, expired timestamp, missing secret, invalid tolerance, and duplicate/malformed t=", async () => {
     const app = new Hono();
     app.post(
       "/webhooks/paymos",
@@ -542,7 +579,12 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       method: "POST",
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(missingHeader.status).toBe(401);
+    await expectProblemResponse(
+      missingHeader,
+      401,
+      "missing_signature",
+      "Missing webhook signature header.",
+    );
 
     // Tampered body
     const tampered = await app.request("/webhooks/paymos", {
@@ -550,9 +592,13 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
       body: VECTOR_WEBHOOK.rawBody.replace("inv_123", "inv_999"),
     });
-    expect(tampered.status).toBe(401);
-    const tamperedText = await tampered.text();
-    expect(tamperedText).not.toContain(VECTOR_WEBHOOK.secret);
+    await expectProblemResponse(
+      tampered,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: [VECTOR_WEBHOOK.secret, "signature_mismatch"] },
+    );
 
     // Duplicate t=
     const dupT = await app.request("/webhooks/paymos", {
@@ -562,7 +608,12 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(dupT.status).toBe(401);
+    await expectProblemResponse(
+      dupT,
+      401,
+      "malformed_header",
+      "Webhook signature header is malformed.",
+    );
 
     // Malformed t=
     const badT = await app.request("/webhooks/paymos", {
@@ -572,9 +623,14 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(badT.status).toBe(401);
+    await expectProblemResponse(
+      badT,
+      401,
+      "malformed_header",
+      "Webhook signature header is malformed.",
+    );
 
-    // Expired timestamp
+    // Expired timestamp (must NOT leak server toleranceSeconds or skewSeconds)
     const expiredApp = new Hono();
     expiredApp.post(
       "/webhooks/paymos",
@@ -590,9 +646,15 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(expired.status).toBe(401);
+    await expectProblemResponse(
+      expired,
+      401,
+      "timestamp_skew",
+      "Webhook timestamp is outside the allowed replay window.",
+      { forbiddenSubstrings: ["301", "300"] },
+    );
 
-    // Empty secret
+    // Empty secret (masked as invalid_signature)
     const unconfiguredApp = new Hono();
     unconfiguredApp.post(
       "/webhooks/paymos",
@@ -604,16 +666,121 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(noSecret.status).toBe(401);
+    await expectProblemResponse(
+      noSecret,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: ["empty_secret", "not configured"] },
+    );
+
+    // Invalid tolerance (masked as invalid_signature so internal config never leaks)
+    const badToleranceApp = new Hono();
+    badToleranceApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret: VECTOR_WEBHOOK.secret,
+        nowSeconds: VECTOR_WEBHOOK.now,
+        toleranceSeconds: 999_999,
+      }),
+      (c) => c.json({ ok: true }),
+    );
+    const badTolerance = await badToleranceApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
+      body: VECTOR_WEBHOOK.rawBody,
+    });
+    await expectProblemResponse(
+      badTolerance,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: ["invalid_tolerance", "86400", "999999", "Replay tolerance"] },
+    );
+
+    // Throwing secret resolver (masked as invalid_signature without leaking exception message)
+    const throwingSecretApp = new Hono();
+    throwingSecretApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret: () => {
+          throw new Error("VAULT_SECRET_CANARY_9876");
+        },
+        nowSeconds: VECTOR_WEBHOOK.now,
+      }),
+      (c) => c.json({ ok: true }),
+    );
+    const throwingSecret = await throwingSecretApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
+      body: VECTOR_WEBHOOK.rawBody,
+    });
+    await expectProblemResponse(
+      throwingSecret,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: ["VAULT_SECRET_CANARY_9876", "empty_secret"] },
+    );
   });
 
-  it("returns 400 on validly signed invalid JSON, null, arrays, and primitives, and invokes custom onError", async () => {
+  it("returns RFC 9457 400 ProblemDetails by default and preserves custom onError for all error codes", async () => {
     const secret = "whsec_test_secret";
     const ts = 1700000000;
-    const errorsSeen: string[] = [];
 
-    const app = new Hono();
-    app.post(
+    // 1. Default RFC 9457 400 responses (no custom onError)
+    const defaultApp = new Hono();
+    defaultApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret,
+        nowSeconds: ts,
+      }),
+      (c) => c.json({ ok: true }),
+    );
+
+    const invalidJsonBody = "{invalid-json";
+    const invalidJsonHeader = await buildWebhookSignatureHeader({
+      secret,
+      timestamp: ts,
+      rawBody: invalidJsonBody,
+    });
+    const invalidJsonRes = await defaultApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: invalidJsonHeader },
+      body: invalidJsonBody,
+    });
+    await expectProblemResponse(
+      invalidJsonRes,
+      400,
+      "invalid_json",
+      "Webhook body is not valid JSON.",
+      { forbiddenSubstrings: ["Expected property name", "Unexpected token", "JSON at position"] },
+    );
+
+    for (const nonObjectBody of ["null", "[1,2]", '"string"', "42", "true"]) {
+      const header = await buildWebhookSignatureHeader({
+        secret,
+        timestamp: ts,
+        rawBody: nonObjectBody,
+      });
+      const res = await defaultApp.request("/webhooks/paymos", {
+        method: "POST",
+        headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: header },
+        body: nonObjectBody,
+      });
+      await expectProblemResponse(
+        res,
+        400,
+        "invalid_payload",
+        "Webhook payload must be a valid JSON object.",
+      );
+    }
+
+    // 2. Custom onError still receives the full PaymosWebhookErrorContext and custom response works cleanly
+    const errorsSeen: string[] = [];
+    const customApp = new Hono();
+    customApp.post(
       "/webhooks/paymos",
       paymosWebhook({
         secret,
@@ -628,7 +795,7 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
 
     for (const badBody of ["{invalid-json", "null", "[1,2]", '"string"', "42", "true"]) {
       const header = await buildWebhookSignatureHeader({ secret, timestamp: ts, rawBody: badBody });
-      const res = await app.request("/webhooks/paymos", {
+      const res = await customApp.request("/webhooks/paymos", {
         method: "POST",
         headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: header },
         body: badBody,
@@ -644,6 +811,30 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       "400:invalid_payload",
       "400:invalid_payload",
     ]);
+
+    // Custom onError also receives internal config codes when explicitly opted in
+    const customConfigErrors: string[] = [];
+    const customEmptySecretApp = new Hono();
+    customEmptySecretApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret: "",
+        nowSeconds: ts,
+        onError: (err, c) => {
+          customConfigErrors.push(`${err.status}:${err.code}:${err.reason ?? ""}`);
+          return c.json({ custom: err.code }, err.status);
+        },
+      }),
+      (c) => c.json({ ok: true }),
+    );
+    const customNoSecretRes = await customEmptySecretApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
+      body: VECTOR_WEBHOOK.rawBody,
+    });
+    expect(customNoSecretRes.status).toBe(401);
+    expect(await customNoSecretRes.json()).toEqual({ custom: "empty_secret" });
+    expect(customConfigErrors).toEqual(["401:empty_secret:empty_secret"]);
   });
 
   it("verifies exact raw bytes before UTF-8 decode: rejects BOM-prepended (401), accepts BOM-signed (200), blocks 0x80/U+FFFD collisions, and rejects legacy header", async () => {
@@ -668,7 +859,7 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
     const jsonBytes = encoder.encode(VECTOR_WEBHOOK.rawBody);
     const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...jsonBytes]);
 
-    // 1. BOM-prepended body using signature computed WITHOUT BOM -> MUST fail 401
+    // 1. BOM-prepended body using signature computed WITHOUT BOM -> MUST fail 401 ProblemDetails
     const bomPrependedRes = await app.request("/webhooks/paymos", {
       method: "POST",
       headers: {
@@ -677,7 +868,12 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       body: bomBytes,
     });
-    expect(bomPrependedRes.status).toBe(401);
+    await expectProblemResponse(
+      bomPrependedRes,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+    );
 
     // 2. BOM-signed body (signature computed over exact BOM + JSON bytes) -> MUST succeed 200
     const bomSigHeader = await buildWebhookSignatureHeader({
@@ -715,9 +911,14 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: replacementSig },
       body: invalidUtf8Bytes,
     });
-    expect(collisionRes.status).toBe(401);
+    await expectProblemResponse(
+      collisionRes,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+    );
 
-    // 4. Validly signed invalid UTF-8 bytes fail closed at strict UTF-8 decode with 400
+    // 4. Validly signed invalid UTF-8 bytes fail closed at strict UTF-8 decode with 400 ProblemDetails
     const invalidUtf8SignedHeader = await buildWebhookSignatureHeader({
       secret,
       timestamp: ts,
@@ -728,9 +929,14 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: invalidUtf8SignedHeader },
       body: invalidUtf8Bytes,
     });
-    expect(invalidUtf8Res.status).toBe(400);
+    await expectProblemResponse(
+      invalidUtf8Res,
+      400,
+      "invalid_utf8",
+      "Webhook body is not valid UTF-8.",
+    );
 
-    // 5. Mixed malformed v1= with valid v1= fails closed 401
+    // 5. Mixed malformed v1= with valid v1= fails closed 401 ProblemDetails
     const malformedV1Res = await app.request("/webhooks/paymos", {
       method: "POST",
       headers: {
@@ -738,9 +944,14 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(malformedV1Res.status).toBe(401);
+    await expectProblemResponse(
+      malformedV1Res,
+      401,
+      "malformed_header",
+      "Webhook signature header is malformed.",
+    );
 
-    // 6. Paymos never accepts x-paymos-signature header -> 401 missing_signature
+    // 6. Paymos never accepts x-paymos-signature header -> 401 missing_signature ProblemDetails
     const wrongHeaderRes = await app.request("/webhooks/paymos", {
       method: "POST",
       headers: {
@@ -748,9 +959,14 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(wrongHeaderRes.status).toBe(401);
+    await expectProblemResponse(
+      wrongHeaderRes,
+      401,
+      "missing_signature",
+      "Missing webhook signature header.",
+    );
 
-    // 7. Throwing nowSeconds() fails closed 401 invalid_timestamp
+    // 7. Throwing nowSeconds() fails closed 401 masked as invalid_signature without leaking exception message
     const throwingClockApp = new Hono();
     throwingClockApp.post(
       "/webhooks/paymos",
@@ -767,10 +983,40 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
       body: VECTOR_WEBHOOK.rawBody,
     });
-    expect(throwingClockRes.status).toBe(401);
-    expect(await throwingClockRes.json()).toMatchObject({
-      error: { code: "invalid_timestamp" },
+    await expectProblemResponse(
+      throwingClockRes,
+      401,
+      "invalid_signature",
+      "Webhook signature verification failed.",
+      { forbiddenSubstrings: ["clock unavailable", "invalid_timestamp", "Reference Unix timestamp"] },
+    );
+
+    // 8. Throwing nowSeconds() still passes code=invalid_timestamp to custom onError without leaking exception message
+    let seenClockError: { status: number; code: string; message: string } | undefined;
+    const throwingClockCustomApp = new Hono();
+    throwingClockCustomApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret,
+        nowSeconds: () => {
+          throw new Error("SENSITIVE_CLOCK_ERROR_CANARY");
+        },
+        onError: (err, c) => {
+          seenClockError = { status: err.status, code: err.code, message: err.message };
+          return c.json({ custom_code: err.code }, err.status);
+        },
+      }),
+      (c) => c.json({ ok: true }),
+    );
+    const throwingClockCustomRes = await throwingClockCustomApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
+      body: VECTOR_WEBHOOK.rawBody,
     });
+    expect(throwingClockCustomRes.status).toBe(401);
+    expect(await throwingClockCustomRes.json()).toEqual({ custom_code: "invalid_timestamp" });
+    expect(seenClockError?.code).toBe("invalid_timestamp");
+    expect(seenClockError?.message).not.toContain("SENSITIVE_CLOCK_ERROR_CANARY");
   });
 });
 

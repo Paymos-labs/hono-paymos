@@ -1,6 +1,6 @@
 {
   "name": "@paymos/hono",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Paymos Hono middleware and zero-dependency edge client for HMAC-SHA256 webhook verification and custodial stablecoin and gold-backed XAUT payments.",
   "keywords": [
     "hono",

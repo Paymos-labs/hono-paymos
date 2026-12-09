@@ -6,7 +6,7 @@ import {
 } from "./crypto.js";
 
 export const PAYMOS_API_BASE_URL = "https://api.paymos.io";
-export const PAYMOS_USER_AGENT = "paymos-hono/1.0.0";
+export const PAYMOS_USER_AGENT = "paymos-hono/1.0.1";
 
 /** Accepted stablecoins (4). XAUT is gold-backed and listed separately. */
 export const PAYMOS_STABLECOINS = ["USDT", "USDC", "USD1", "DAI"] as const;
