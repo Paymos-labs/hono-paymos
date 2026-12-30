@@ -728,6 +728,20 @@ export class PaymosClient {
   }
 
   /**
+   * Safe environment indicator inferred from the configured API key prefix
+   * (`"live"` for `*_live_*`, `"test"` for `*_test_*`, or `null` when unprefixed).
+   */
+  get environment(): "live" | "test" | null {
+    if (/^(?:pk|rk)_live_/i.test(this.apiKey)) {
+      return "live";
+    }
+    if (/^(?:pk|rk)_test_/i.test(this.apiKey)) {
+      return "test";
+    }
+    return null;
+  }
+
+  /**
    * Executes a signed HTTP request against the Paymos Merchant API (`/v1/*`).
    * Retries idempotent methods on transport errors and 5xx, and retries 429 on GET/HEAD/OPTIONS/POST.
    */
@@ -743,10 +757,11 @@ export class PaymosClient {
     if (
       typeof path !== "string" ||
       !path.startsWith("/") ||
+      /(?:^|\/)\.\.?(?:\/|$)/.test(path) ||
       /[?#\s\u0000-\u001f\u007f]/.test(path)
     ) {
       throw new TypeError(
-        "Request path must start with '/' and must not contain '?', '#', whitespace, or control characters.",
+        "Request path must start with '/' and must not contain dot-segments, '?', '#', whitespace, or control characters.",
       );
     }
     const upperMethod = method.toUpperCase();
@@ -800,6 +815,7 @@ export class PaymosClient {
           method: upperMethod,
           headers,
           signal: controller.signal,
+          redirect: "manual",
         };
         if (bodyText !== "") {
           init.body = bodyText;
@@ -809,6 +825,16 @@ export class PaymosClient {
         if (externalSignal?.aborted) {
           await response.body?.cancel().catch(() => undefined);
           throw createAbortError(externalSignal);
+        }
+
+        if (
+          response.type === "opaqueredirect" ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new PaymosError(
+            `Paymos API returned unexpected HTTP redirect (${response.status || "opaque"}); redirects are disabled.`,
+          );
         }
 
         if (shouldRetry(upperMethod, response.status) && attempt < this.maxRetries) {
@@ -967,7 +993,7 @@ export class PaymosClient {
    * Fetches an invoice by ID via `GET /v1/invoices/{id}`.
    */
   getInvoice(invoiceId: string, options?: RequestCallOptions): Promise<Invoice> {
-    const id = requireNonEmptyField(invoiceId, "invoice_id");
+    const id = requireResourceId(invoiceId, "invoice_id");
     return this.request<Invoice>("GET", `/v1/invoices/${encodePathSegment(id)}`, {
       signal: options?.signal,
     });
@@ -978,7 +1004,7 @@ export class PaymosClient {
    * Requires a non-empty `reason` of 1–500 UTF-16 code units.
    */
   cancelInvoice(invoiceId: string, reason: string, options?: RequestCallOptions): Promise<Invoice> {
-    const id = requireNonEmptyField(invoiceId, "invoice_id");
+    const id = requireResourceId(invoiceId, "invoice_id");
     if (typeof reason !== "string" || reason.trim().length === 0 || reason.length > 500) {
       throw new TypeError("Cancellation reason must be a non-empty string of 1 to 500 UTF-16 code units.");
     }
@@ -1024,7 +1050,7 @@ export class PaymosClient {
    * Fetches a refund by ID via `GET /v1/refunds/{id}`.
    */
   getRefund(refundId: string, options?: RequestCallOptions): Promise<Refund> {
-    const id = requireNonEmptyField(refundId, "refund_id");
+    const id = requireResourceId(refundId, "refund_id");
     return this.request<Refund>("GET", `/v1/refunds/${encodePathSegment(id)}`, {
       signal: options?.signal,
     });
@@ -1066,4 +1092,12 @@ function requireNonEmptyField(value: unknown, fieldName: string): string {
     throw new TypeError(`${fieldName} must be a non-empty string.`);
   }
   return value.trim();
+}
+
+function requireResourceId(value: unknown, fieldName: string): string {
+  const trimmed = requireNonEmptyField(value, fieldName);
+  if (trimmed === "." || trimmed === "..") {
+    throw new TypeError(`${fieldName} must not be a "." or ".." dot-segment.`);
+  }
+  return trimmed;
 }

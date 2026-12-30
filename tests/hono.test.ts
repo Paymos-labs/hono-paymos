@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PAYMOS_ACCEPTED_ASSETS,
   PAYMOS_API_BASE_URL,
@@ -13,10 +13,12 @@ import {
   PaymosApiError,
   PaymosClient,
   PaymosConfigurationError,
+  PaymosError,
   buildWebhookSignatureHeader,
   canonicalizeQuery,
   computeBodyHash,
   constantTimeEqual,
+  encodePathSegment,
   isAcceptedCryptoAsset,
   isValidBaseUrl,
   isValidDecimalAmount,
@@ -461,21 +463,40 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       },
     );
 
-    // Dual-v1 rotation header from contract.json
+    // Dual-v1 rotation header for sandbox whsec_test_* secret with explicit boolean data.is_test
+    const sandboxBody = JSON.stringify({
+      event_id: "evt_123",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: VECTOR_WEBHOOK.timestamp,
+      data: { invoice_id: "inv_123", is_test: true },
+    });
+    const dualHeader = await buildWebhookSignatureHeader({
+      secret: "whsec_test_old_secret",
+      secondarySecret: VECTOR_WEBHOOK.secret,
+      timestamp: VECTOR_WEBHOOK.timestamp,
+      rawBody: sandboxBody,
+    });
+    const singleHeader = await buildWebhookSignatureHeader({
+      secret: VECTOR_WEBHOOK.secret,
+      timestamp: VECTOR_WEBHOOK.timestamp,
+      rawBody: sandboxBody,
+    });
+
     const dualRes = await app.request("/webhooks/paymos", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header,
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: dualHeader,
       },
-      body: VECTOR_WEBHOOK.rawBody,
+      body: sandboxBody,
     });
     expect(dualRes.status).toBe(200);
     expect(await dualRes.json()).toEqual({
       ok: true,
       event_id: "evt_123",
       event_type: "invoice.paid",
-      raw_length: VECTOR_WEBHOOK.rawBody.length,
+      raw_length: sandboxBody.length,
     });
 
     // Single-v1 header
@@ -483,9 +504,9 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: `t=${VECTOR_WEBHOOK.timestamp},v1=${VECTOR_WEBHOOK.signature}`,
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: singleHeader,
       },
-      body: VECTOR_WEBHOOK.rawBody,
+      body: sandboxBody,
     });
     expect(singleRes.status).toBe(200);
   });
@@ -532,12 +553,24 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
       (c) => c.json({ received: c.get("paymosWebhookEvent").event_id }),
     );
 
+    const workerBody = JSON.stringify({
+      event_id: "evt_123",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: VECTOR_WEBHOOK.timestamp,
+      data: { invoice_id: "inv_123", is_test: true },
+    });
+    const workerHeader = await buildWebhookSignatureHeader({
+      secret: VECTOR_WEBHOOK.secret,
+      timestamp: VECTOR_WEBHOOK.timestamp,
+      rawBody: workerBody,
+    });
     const okRes = await app.request(
       "/webhooks/paymos",
       {
         method: "POST",
-        headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: VECTOR_WEBHOOK.header },
-        body: VECTOR_WEBHOOK.rawBody,
+        headers: { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: workerHeader },
+        body: workerBody,
       },
       { PAYMOS_WEBHOOK_SECRET: VECTOR_WEBHOOK.secret },
     );
@@ -856,15 +889,27 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
         }),
     );
 
-    const jsonBytes = encoder.encode(VECTOR_WEBHOOK.rawBody);
+    const bomPayload = JSON.stringify({
+      event_id: "evt_123",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: ts,
+      data: { invoice_id: "inv_123", is_test: true },
+    });
+    const jsonBytes = encoder.encode(bomPayload);
     const bomBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...jsonBytes]);
+    const noBomSigHeader = await buildWebhookSignatureHeader({
+      secret,
+      timestamp: ts,
+      rawBody: jsonBytes,
+    });
 
     // 1. BOM-prepended body using signature computed WITHOUT BOM -> MUST fail 401 ProblemDetails
     const bomPrependedRes = await app.request("/webhooks/paymos", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: `t=${ts},v1=${VECTOR_WEBHOOK.signature}`,
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: noBomSigHeader,
       },
       body: bomBytes,
     });
@@ -1017,6 +1062,154 @@ describe("Hono paymosWebhook middleware end-to-end", () => {
     expect(await throwingClockCustomRes.json()).toEqual({ custom_code: "invalid_timestamp" });
     expect(seenClockError?.code).toBe("invalid_timestamp");
     expect(seenClockError?.message).not.toContain("SENSITIVE_CLOCK_ERROR_CANARY");
+  });
+
+  it("enforces whsec_live_/whsec_test_ parity against PaymosClient/apiKey/environment and strict boolean data.is_test (R10-A5-02)", async () => {
+    const ts = 1700000000;
+
+    // Safe PaymosClient.environment getter
+    const liveClient = new PaymosClient({ apiKey: "pk_live_hono_1", apiSecret: "sk_live_hono_1" });
+    const testClient = new PaymosClient({ apiKey: "pk_test_hono_1", apiSecret: "sk_test_hono_1" });
+    const customClient = new PaymosClient({ apiKey: "custom_key_1", apiSecret: "custom_secret_1" });
+    expect(liveClient.environment).toBe("live");
+    expect(testClient.environment).toBe("test");
+    expect(customClient.environment).toBeNull();
+
+    // Static configuration mismatch throws PaymosConfigurationError immediately
+    expect(() =>
+      paymosWebhook({ secret: "whsec_test_1", apiKey: "pk_live_1" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() =>
+      paymosWebhook({ secret: "whsec_live_1", environment: "sandbox" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() =>
+      paymosWebhook({ secret: "whsec_live_1", environment: "staging" }),
+    ).toThrow(PaymosConfigurationError);
+
+    // Runtime check against context paymosClient (pk_live_*) + whsec_test_* secret -> HTTP 403 environment_mismatch before handler
+    const handlerSpy = vi.fn();
+    const mismatchApp = new Hono();
+    mismatchApp.use("/webhooks/*", paymosClient(liveClient));
+    mismatchApp.post(
+      "/webhooks/paymos",
+      paymosWebhook({
+        secret: () => "whsec_test_mismatch_1",
+        nowSeconds: ts,
+      }),
+      (c) => {
+        handlerSpy();
+        return c.json({ ok: true });
+      },
+    );
+    const liveBody = JSON.stringify({
+      event_id: "evt_hono_env_1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: ts,
+      data: { invoice_id: "inv_1", is_test: false },
+    });
+    const mismatchRes = await mismatchApp.request("/webhooks/paymos", {
+      method: "POST",
+      headers: {
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: await buildWebhookSignatureHeader({
+          secret: "whsec_test_mismatch_1",
+          timestamp: ts,
+          rawBody: liveBody,
+        }),
+      },
+      body: liveBody,
+    });
+    expect(mismatchRes.status).toBe(403);
+    expect(await mismatchRes.json()).toEqual({
+      type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+      title: "Forbidden",
+      status: 403,
+      detail:
+        "Webhook secret or event environment does not match the configured Paymos environment.",
+      code: "environment_mismatch",
+    });
+    expect(handlerSpy).not.toHaveBeenCalled();
+
+    // Live route rejects is_test: true, missing is_test, and non-boolean is_test with HTTP 403 before next()
+    const liveSecret = "whsec_live_hono_1";
+    const genericSecret = "whsec_generic_hono_1";
+    const liveApp = new Hono();
+    liveApp.use("/webhooks/*", paymosClient(liveClient));
+    liveApp.post(
+      "/webhooks/live",
+      paymosWebhook({ secret: liveSecret, nowSeconds: ts }),
+      (c) => {
+        handlerSpy(c.get("paymosWebhookEvent").event_id);
+        return c.json({ ok: true });
+      },
+    );
+    liveApp.post(
+      "/webhooks/generic",
+      paymosWebhook({ secret: genericSecret, nowSeconds: ts }),
+      (c) => {
+        handlerSpy(c.get("paymosWebhookEvent").event_id);
+        return c.json({ ok: true });
+      },
+    );
+
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_1" },
+      { invoice_id: "inv_1", is_test: "false" },
+      { invoice_id: "inv_1", is_test: 0 },
+      { invoice_id: "inv_1", is_test: null },
+    ]) {
+      const body = JSON.stringify({
+        event_id: "evt_hono_bad",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: ts,
+        data: badData,
+      });
+      const res = await liveApp.request("/webhooks/live", {
+        method: "POST",
+        headers: {
+          [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: await buildWebhookSignatureHeader({
+            secret: liveSecret,
+            timestamp: ts,
+            rawBody: body,
+          }),
+        },
+        body,
+      });
+      expect(res.status).toBe(403);
+      const problem = (await res.json()) as { code: string; status: number };
+      expect(problem.code).toBe("environment_mismatch");
+    }
+    expect(handlerSpy).not.toHaveBeenCalled();
+
+    // Valid live event (is_test: false) succeeds on both whsec_live_* and generic whsec_* with liveClient
+    const okRes1 = await liveApp.request("/webhooks/live", {
+      method: "POST",
+      headers: {
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: await buildWebhookSignatureHeader({
+          secret: liveSecret,
+          timestamp: ts,
+          rawBody: liveBody,
+        }),
+      },
+      body: liveBody,
+    });
+    expect(okRes1.status).toBe(200);
+
+    const okRes2 = await liveApp.request("/webhooks/generic", {
+      method: "POST",
+      headers: {
+        [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: await buildWebhookSignatureHeader({
+          secret: genericSecret,
+          timestamp: ts,
+          rawBody: liveBody,
+        }),
+      },
+      body: liveBody,
+    });
+    expect(okRes2.status).toBe(200);
+    expect(handlerSpy).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1497,6 +1690,85 @@ describe("Hono paymosClient middleware and PaymosClient API contract", () => {
         `apiKey must be rejected: ${JSON.stringify(badApiKey)}`,
       ).toThrow(PaymosConfigurationError);
     }
+  });
+
+  it('sets redirect:"manual" and fails closed on 3xx and opaqueredirect without retrying or reading body (R9-A4-04)', async () => {
+    for (const status of [301, 302, 307, 308]) {
+      let attempts = 0;
+      let bodyRead = false;
+      const client = new PaymosClient({
+        apiKey: "pk_test_key",
+        apiSecret: "sk_test_secret",
+        retry: { maxRetries: 2, baseDelayMs: 0 },
+        fetch: async (_input, init) => {
+          attempts += 1;
+          expect(init?.redirect).toBe("manual");
+          return {
+            type: "basic",
+            status,
+            ok: false,
+            headers: new Headers({ location: "https://evil.example/steal" }),
+            body: { cancel: async () => undefined },
+            text: async () => {
+              bodyRead = true;
+              return "";
+            },
+          } as unknown as Response;
+        },
+      });
+      await expect(client.getInvoice("inv_redir")).rejects.toThrow(PaymosError);
+      expect(attempts).toBe(1);
+      expect(bodyRead).toBe(false);
+    }
+
+    let opaqueAttempts = 0;
+    let opaqueBodyRead = false;
+    const opaqueClient = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      retry: { maxRetries: 2, baseDelayMs: 0 },
+      fetch: async (_input, init) => {
+        opaqueAttempts += 1;
+        expect(init?.redirect).toBe("manual");
+        return {
+          type: "opaqueredirect",
+          status: 0,
+          ok: false,
+          headers: new Headers(),
+          body: { cancel: async () => undefined },
+          text: async () => {
+            opaqueBodyRead = true;
+            return "";
+          },
+        } as unknown as Response;
+      },
+    });
+    await expect(opaqueClient.getInvoice("inv_opaque")).rejects.toThrow(PaymosError);
+    expect(opaqueAttempts).toBe(1);
+    expect(opaqueBodyRead).toBe(false);
+  });
+
+  it('rejects "." and ".." dot-segments in resource IDs and paths while preserving encodePathSegment("a/b") === "a%2Fb" (R9-A4-05)', async () => {
+    expect(encodePathSegment("a/b")).toBe("a%2Fb");
+
+    let fetchCalls = 0;
+    const client = new PaymosClient({
+      apiKey: "pk_test_key",
+      apiSecret: "sk_test_secret",
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response("{}", { status: 200 });
+      },
+    });
+
+    for (const dotId of [".", "..", " . ", " .. "]) {
+      expect(() => client.getInvoice(dotId)).toThrow(TypeError);
+      expect(() => client.cancelInvoice(dotId, "reason")).toThrow(TypeError);
+      expect(() => client.getRefund(dotId)).toThrow(TypeError);
+    }
+    await expect(client.request("GET", "/v1/invoices/..")).rejects.toThrow(TypeError);
+    await expect(client.request("GET", "/v1/./invoices")).rejects.toThrow(TypeError);
+    expect(fetchCalls).toBe(0);
   });
 });
 
