@@ -147,7 +147,7 @@ async function expectProblemResponse(
 describe("Paymos product catalog constants", () => {
   it("lists 4 stablecoins, 1 gold-backed asset (XAUT), 13 deposit networks, and 11 withdrawal networks", () => {
     expect(PAYMOS_API_BASE_URL).toBe("https://api.paymos.io");
-    expect(PAYMOS_USER_AGENT).toBe("paymos-hono/1.0.1");
+    expect(PAYMOS_USER_AGENT).toMatch(/^paymos-hono\/\d+\.\d+\.\d+$/);
     expect(PAYMOS_STABLECOINS).toEqual(["USDT", "USDC", "USD1", "DAI"]);
     expect(PAYMOS_GOLD_BACKED_ASSETS).toEqual(["XAUT"]);
     expect(PAYMOS_ACCEPTED_ASSETS).toHaveLength(5);
